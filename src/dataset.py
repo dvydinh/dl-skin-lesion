@@ -30,6 +30,19 @@ def _is_missing(val: Any) -> bool:
     return str(val).strip().lower() in MISSING_TOKENS
 
 
+ALL_FIELD_MASKS = ["000", "100", "010", "001", "110", "101", "011", "111"]
+
+
+def parse_field_mask(mask: str | None) -> tuple[bool, bool, bool] | None:
+    """Parse an (age, sex, localization) allowed-field bitstring such as "101"."""
+    if mask is None:
+        return None
+    mask = str(mask).strip()
+    if len(mask) != 3 or any(ch not in "01" for ch in mask):
+        raise ValueError(f"Field mask must be a 3-char bitstring like '101', got {mask!r}")
+    return (mask[0] == "1", mask[1] == "1", mask[2] == "1")
+
+
 class MetadataProcessor:
     """Leakage-free clinical metadata encoder fit strictly on training rows."""
 
@@ -52,6 +65,13 @@ class MetadataProcessor:
     @property
     def meta_dim(self) -> int:
         return 2 + len(self.sex_vocab) + len(self.loc_vocab)
+
+    @property
+    def field_blocks(self) -> tuple[tuple[int, int], tuple[int, int], tuple[int, int]]:
+        """Column ranges [start, stop) of (age, sex, localization) in meta_vec."""
+        sex_start = 2
+        loc_start = sex_start + len(self.sex_vocab)
+        return ((0, 2), (sex_start, loc_start), (loc_start, self.meta_dim))
 
     def fit(self, train_df: pd.DataFrame) -> "MetadataProcessor":
         """Fit age statistics and categorical vocabularies on train_df only."""
@@ -96,25 +116,29 @@ class MetadataProcessor:
     ) -> tuple[np.ndarray, np.ndarray]:
         """Encode a single row into (meta_vec, meta_mask) float32 arrays."""
         has_age = not drop_age and not _is_missing(age_val)
+        age_z = 0.0
         if has_age:
             try:
                 age_f = float(age_val)
-                age_z = (age_f - self.age_mean) / self.age_std
             except (TypeError, ValueError):
+                age_f = float("nan")
+            if math.isfinite(age_f):
+                age_z = (age_f - self.age_mean) / self.age_std
+            else:
                 has_age = False
-                age_z = 0.0
-        else:
-            age_z = 0.0
 
+        # Out-of-vocabulary categories are mapped to "unknown" AND flagged absent.
         has_sex = not drop_sex and not _is_missing(sex_val)
         sex_key = str(sex_val).strip().lower() if has_sex else "unknown"
-        if sex_key not in self._sex_to_idx:
+        if sex_key not in self._sex_to_idx or sex_key == "unknown":
             sex_key = "unknown"
+            has_sex = False
 
         has_loc = not drop_loc and not _is_missing(loc_val)
         loc_key = str(loc_val).strip().lower() if has_loc else "unknown"
-        if loc_key not in self._loc_to_idx:
+        if loc_key not in self._loc_to_idx or loc_key == "unknown":
             loc_key = "unknown"
+            has_loc = False
 
         meta_vec = np.zeros(self.meta_dim, dtype=np.float32)
         meta_vec[0] = np.float32(age_z)
@@ -200,6 +224,7 @@ class HAM10000Dataset(Dataset):
         transform: transforms.Compose,
         eval_missing_meta_rate: float = 0.0,
         eval_mask_seed: int = 42,
+        eval_field_mask: str | None = None,
     ) -> None:
         self.df = df.reset_index(drop=True)
         self.data_dir = Path(data_dir)
@@ -207,6 +232,10 @@ class HAM10000Dataset(Dataset):
         self.transform = transform
         self.eval_missing_meta_rate = float(eval_missing_meta_rate)
         self.eval_mask_seed = int(eval_mask_seed)
+        # Allowed-field bitmask in (age, sex, localization) order, e.g. "101".
+        # Effective presence is m' = m_natural * allowed; dropped fields are
+        # encoded exactly as unknown. None means keep natural metadata.
+        self.eval_allowed = parse_field_mask(eval_field_mask)
         self._image_index: dict[str, Path] | None = None
         if len(self.df) > 0 and not (self.data_dir / str(self.df.iloc[0]["rel_path"])).is_file():
             image_exts = {".jpg", ".jpeg", ".png"}
@@ -236,13 +265,19 @@ class HAM10000Dataset(Dataset):
             rng = np.random.default_rng(self.eval_mask_seed + idx)
             drop_all = bool(rng.random() < self.eval_missing_meta_rate)
 
+        drop_age = drop_sex = drop_loc = drop_all
+        if self.eval_allowed is not None:
+            drop_age = drop_age or not self.eval_allowed[0]
+            drop_sex = drop_sex or not self.eval_allowed[1]
+            drop_loc = drop_loc or not self.eval_allowed[2]
+
         meta_vec, meta_mask = self.meta_processor.transform_row(
             row.get("age"),
             row.get("sex"),
             row.get("localization"),
-            drop_age=drop_all,
-            drop_sex=drop_all,
-            drop_loc=drop_all,
+            drop_age=drop_age,
+            drop_sex=drop_sex,
+            drop_loc=drop_loc,
         )
 
         return {

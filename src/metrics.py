@@ -105,7 +105,7 @@ def compute_classification_metrics(
     }
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def measure_efficiency(
     model: torch.nn.Module,
     img_size: int,
@@ -114,8 +114,15 @@ def measure_efficiency(
     batch_size: int = 1,
     num_warmup: int = 10,
     num_iters: int = 30,
+    precision: str = "fp32",
 ) -> dict[str, Any]:
-    """Measure parameter counts, per-image inference latency, and peak VRAM."""
+    """Measure parameter counts, per-image inference latency, and peak VRAM.
+
+    Protocol: model.eval() + inference_mode, synthetic input already on device
+    (excludes data loading, preprocessing, host-device transfer and model load),
+    explicit precision (fp32, or fp16 autocast on CUDA), GPU synchronised around
+    every timed forward. Mean and median per-image latency are reported.
+    """
     model.eval()
     total_params = sum(p.numel() for p in model.parameters())
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
@@ -125,23 +132,32 @@ def measure_efficiency(
     dummy_mask = torch.ones(batch_size, 3, device=device)
 
     use_cuda = device.type == "cuda"
+    use_fp16 = precision == "fp16" and use_cuda
     if use_cuda:
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats(device)
 
+    def _forward() -> None:
+        with torch.autocast("cuda", dtype=torch.float16, enabled=use_fp16):
+            _ = model(dummy_img, dummy_meta, dummy_mask)
+
     for _ in range(num_warmup):
-        _ = model(dummy_img, dummy_meta, dummy_mask)
+        _forward()
     if use_cuda:
         torch.cuda.synchronize(device)
 
-    t0 = time.perf_counter()
+    times_ms: list[float] = []
     for _ in range(num_iters):
-        _ = model(dummy_img, dummy_meta, dummy_mask)
-    if use_cuda:
-        torch.cuda.synchronize(device)
-    elapsed = time.perf_counter() - t0
+        if use_cuda:
+            torch.cuda.synchronize(device)
+        t0 = time.perf_counter()
+        _forward()
+        if use_cuda:
+            torch.cuda.synchronize(device)
+        times_ms.append((time.perf_counter() - t0) * 1000.0 / batch_size)
 
-    latency_ms_per_image = (elapsed * 1000.0) / (num_iters * batch_size)
+    latency_ms_per_image = float(np.mean(times_ms))
+    latency_median = float(np.median(times_ms))
     peak_vram_mb = (
         float(torch.cuda.max_memory_allocated(device) / (1024.0 * 1024.0))
         if use_cuda
@@ -152,6 +168,11 @@ def measure_efficiency(
         "total_params": int(total_params),
         "trainable_params": int(trainable_params),
         "latency_ms_per_image": round(latency_ms_per_image, 3),
+        "latency_ms_per_image_median": round(latency_median, 3),
+        "precision": "fp16_autocast" if use_fp16 else "fp32",
+        "num_warmup": int(num_warmup),
+        "num_iters": int(num_iters),
+        "timing_scope": "model forward only, input resident on device",
         "peak_vram_mb": round(peak_vram_mb, 2),
         "device": torch.cuda.get_device_name(device) if use_cuda else "cpu",
         "batch_size": int(batch_size),

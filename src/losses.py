@@ -20,6 +20,8 @@ class LogitAdjustedFocalLoss(nn.Module):
         label_smoothing: float = 0.0,
     ) -> None:
         super().__init__()
+        if float(gamma) < 0.0:
+            raise ValueError(f"gamma must be >= 0, got {gamma}")
         counts = torch.as_tensor(class_counts, dtype=torch.float32)
         priors = counts / counts.sum().clamp_min(1.0)
         logit_adj = float(tau) * torch.log(priors.clamp_min(1e-12))
@@ -28,19 +30,41 @@ class LogitAdjustedFocalLoss(nn.Module):
         self.label_smoothing = float(label_smoothing)
 
     def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-        adj_logits = logits + self.logit_adj.to(dtype=logits.dtype)
+        return self.per_sample(logits, targets).mean()
+
+    def per_sample(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        """L = -(1 - q_y)^gamma * log q_y with q = softmax(z + tau * log pi).
+
+        The focal weight is NOT detached: gradients flow through (1 - q_y)^gamma.
+        The prior adjustment is applied only inside the loss; fusion and prediction
+        use the raw branch logits. Half-precision inputs are upcast to FP32.
+        """
+        z = logits.float() if logits.dtype in (torch.float16, torch.bfloat16) else logits
+        a = z + self.logit_adj.to(dtype=z.dtype)
+        log_q = F.log_softmax(a, dim=1)
+        log_pt = log_q.gather(1, targets[:, None]).squeeze(1)
         ce = F.cross_entropy(
-            adj_logits,
+            a,
             targets,
             reduction="none",
             label_smoothing=self.label_smoothing,
         )
-        if self.gamma <= 0.0:
-            return ce.mean()
-        with torch.no_grad():
-            pt = torch.exp(-F.cross_entropy(adj_logits, targets, reduction="none"))
-        focal_weight = (1.0 - pt) ** self.gamma
-        return (focal_weight * ce).mean()
+        if self.gamma == 0.0:
+            return ce
+        weight = (-torch.expm1(log_pt)).clamp_min(0.0).pow(self.gamma)
+        return weight * ce
+
+
+def per_sample_loss(criterion: nn.Module, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+    """Unreduced loss for any criterion produced by build_loss."""
+    if isinstance(criterion, LogitAdjustedFocalLoss):
+        return criterion.per_sample(logits, targets)
+    if isinstance(criterion, nn.CrossEntropyLoss):
+        weight = criterion.weight.to(logits) if criterion.weight is not None else None
+        return F.cross_entropy(
+            logits, targets, weight=weight, reduction="none", label_smoothing=criterion.label_smoothing
+        )
+    raise TypeError(f"Unsupported criterion: {type(criterion).__name__}")
 
 
 def build_loss(loss_cfg: dict[str, Any], train_class_counts: Sequence[int]) -> nn.Module:
