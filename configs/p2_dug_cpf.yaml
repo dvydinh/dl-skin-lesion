@@ -11,6 +11,7 @@ model:
   meta_drop: 0.4
   modality_dropout_p: 0.3
   meta_loss_weight: 0.5
+  gate_variant: full   # full (U) | mask_only (M) | fixed (F)
 
 loss:
   name: logit_adjusted_focal

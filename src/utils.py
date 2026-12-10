@@ -52,6 +52,7 @@ def load_trained_run(
         model_cfg,
         meta_dim=meta_proc.meta_dim,
         unknown_meta_vec=meta_proc.unknown_vector(),
+        meta_blocks=meta_proc.field_blocks,
     ).to(device)
     model.load_state_dict(ckpt["model_state_dict"])
     model.eval()

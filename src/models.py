@@ -11,53 +11,140 @@ import torch
 import torch.nn as nn
 
 
+FieldBlocks = tuple[tuple[int, int], tuple[int, int], tuple[int, int]]
+
+# Six partial-drop patterns over (age, sex, localization): drop one or two fields,
+# never zero and never all three (all-three is handled by the drop-all branch).
+_PARTIAL_DROP_PATTERNS = torch.tensor(
+    [
+        [1, 0, 0],
+        [0, 1, 0],
+        [0, 0, 1],
+        [1, 1, 0],
+        [1, 0, 1],
+        [0, 1, 1],
+    ],
+    dtype=torch.bool,
+)
+
+
+def default_field_blocks(meta_dim: int, num_sex: int = 3) -> FieldBlocks:
+    """Legacy HAM10000 layout: [age_z, age_missing] + sex one-hot + loc one-hot."""
+    return ((0, 2), (2, 2 + num_sex), (2 + num_sex, int(meta_dim)))
+
+
+def apply_field_mask(
+    meta: torch.Tensor,
+    presence: torch.Tensor,
+    drop_fields: torch.Tensor,
+    unknown_vector: torch.Tensor,
+    blocks: FieldBlocks,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Remove whole field blocks: copy the unknown encoding and clear presence bits.
+
+    drop_fields[b, j] is True when field j (age, sex, loc) must be removed for row b.
+    Effective presence is m' = m * (1 - d); a naturally missing field never comes back.
+    Inputs are not modified in place.
+    """
+    masked = meta.clone()
+    flags = presence.clone()
+    neutral = unknown_vector.to(device=meta.device, dtype=meta.dtype)
+    for field_idx, (start, stop) in enumerate(blocks):
+        rows = drop_fields[:, field_idx].bool()
+        if torch.any(rows):
+            masked[rows, start:stop] = neutral[start:stop]
+            flags[rows, field_idx] = 0.0
+    return masked, flags
+
+
+def sample_modality_dropout(
+    bsz: int,
+    modality_dropout_p: float,
+    device: torch.device,
+    generator: torch.Generator | None = None,
+) -> torch.Tensor:
+    """Sample a (bsz, 3) boolean drop matrix d.
+
+    With prob p a row is dropped; half of dropped rows lose all three fields,
+    the other half lose one or two fields drawn uniformly from six patterns.
+    """
+    drop = torch.zeros((bsz, 3), dtype=torch.bool, device=device)
+    if modality_dropout_p <= 0.0 or bsz == 0:
+        return drop
+    r = torch.rand((bsz, 2), device=device, generator=generator)
+    drop_sample = r[:, 0] < modality_dropout_p
+    drop_all = drop_sample & (r[:, 1] < 0.5)
+    partial = drop_sample & ~drop_all
+    drop[drop_all] = True
+    n_partial = int(partial.sum().item())
+    if n_partial > 0:
+        idx = torch.randint(
+            0, _PARTIAL_DROP_PATTERNS.size(0), (n_partial,), device=device, generator=generator
+        )
+        drop[partial] = _PARTIAL_DROP_PATTERNS.to(device)[idx]
+    return drop
+
+
 def _apply_modality_dropout(
     meta: torch.Tensor,
     meta_mask: torch.Tensor,
     unknown_meta_vec: torch.Tensor,
     modality_dropout_p: float,
     is_training: bool,
+    blocks: FieldBlocks,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Randomly mask full or partial metadata fields during training."""
+    """Training-time metadata dropout that truly removes whole field blocks."""
     if not is_training or modality_dropout_p <= 0.0:
         return meta, meta_mask
-
-    bsz = meta.size(0)
-    device = meta.device
-    drop_sample = torch.rand(bsz, device=device) < modality_dropout_p
-    if not torch.any(drop_sample):
+    drop = sample_modality_dropout(meta.size(0), modality_dropout_p, meta.device)
+    if not torch.any(drop):
         return meta, meta_mask
+    return apply_field_mask(meta, meta_mask, drop, unknown_meta_vec, blocks)
 
-    meta = meta.clone()
-    meta_mask = meta_mask.clone()
-    unk = unknown_meta_vec.to(device=device, dtype=meta.dtype)
 
-    # 50% of dropped samples lose all metadata; 50% lose a random subset of fields.
-    drop_all_mask = drop_sample & (torch.rand(bsz, device=device) < 0.5)
-    if torch.any(drop_all_mask):
-        meta[drop_all_mask] = unk
-        meta_mask[drop_all_mask] = 0.0
+GATE_VARIANTS = ("full", "mask_only", "fixed")
 
-    partial_mask = drop_sample & (~drop_all_mask)
-    if torch.any(partial_mask):
-        field_drop = torch.rand((bsz, 3), device=device) < 0.5
-        none_dropped = ~torch.any(field_drop, dim=1)
-        if torch.any(none_dropped & partial_mask):
-            rand_col = torch.randint(0, 3, (bsz,), device=device)
-            field_drop[torch.arange(bsz, device=device), rand_col] = True
 
-        age_drop = partial_mask & field_drop[:, 0]
-        if torch.any(age_drop):
-            meta[age_drop, 0] = 0.0
-            meta[age_drop, 1] = 1.0
-            meta_mask[age_drop, 0] = 0.0
+def normalized_entropy(vis_logits: torch.Tensor) -> torch.Tensor:
+    """u = H(softmax(z_v)) / log C in [0, 1], computed in FP32 on detached logits."""
+    probs = torch.softmax(vis_logits.detach().float(), dim=1)
+    entropy = -(probs * torch.log(probs.clamp_min(1e-12))).sum(dim=1, keepdim=True)
+    return entropy / math.log(max(2, vis_logits.size(1)))
 
-        for col in (1, 2):
-            col_drop = partial_mask & field_drop[:, col]
-            if torch.any(col_drop):
-                meta_mask[col_drop, col] = 0.0
 
-    return meta, meta_mask
+def fuse_logits_variant(
+    vis_logits: torch.Tensor,
+    meta_logits: torch.Tensor,
+    meta_mask: torch.Tensor,
+    gate_w_u: torch.Tensor,
+    gate_w_mask: torch.Tensor,
+    gate_bias: torch.Tensor,
+    raw_alpha: torch.Tensor,
+    variant: str = "full",
+    u_override: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Shared fusion rule for V/F/M/U comparisons on the same frozen logits.
+
+    u_override allows permutation controls (shuffle u within a mask group).
+    """
+    z_v = vis_logits.detach()
+    z_m = meta_logits.detach()
+    mask = meta_mask.to(dtype=z_v.dtype)
+    has_any_meta = (mask.sum(dim=1, keepdim=True) > 0.0).to(dtype=z_v.dtype)
+    alpha = torch.sigmoid(raw_alpha)
+    if variant == "fixed":
+        eff_gate = alpha * has_any_meta
+    elif variant in ("full", "mask_only"):
+        gate_logit = (mask * gate_w_mask).sum(dim=1, keepdim=True) + gate_bias
+        if variant == "full":
+            u = normalized_entropy(z_v) if u_override is None else u_override
+            gate_logit = gate_logit + gate_w_u * u.to(dtype=z_v.dtype)
+        eff_gate = alpha * torch.sigmoid(gate_logit) * has_any_meta
+    else:
+        raise ValueError(f"Unknown fusion variant: {variant}")
+    # Multiplying by an exact zero keeps z_full == z_v bit-for-bit when m = 000.
+    fused = torch.where(has_any_meta > 0, z_v + eff_gate * z_m, z_v)
+    return fused, eff_gate
 
 
 class ImageOnlyNet(nn.Module):
@@ -149,8 +236,10 @@ class ReliabilityGatedFusionNet(nn.Module):
         use_reliability_gate: bool = True,
         aux_visual_weight: float = 0.3,
         unknown_meta_vec: np.ndarray | None = None,
+        meta_blocks: FieldBlocks | None = None,
     ) -> None:
         super().__init__()
+        self.meta_blocks = meta_blocks or default_field_blocks(meta_dim)
         self.visual_encoder = timm.create_model(
             backbone,
             pretrained=pretrained,
@@ -207,6 +296,7 @@ class ReliabilityGatedFusionNet(nn.Module):
             unknown_meta_vec=self.unknown_meta_vec,
             modality_dropout_p=self.modality_dropout_p,
             is_training=self.training,
+            blocks=self.meta_blocks,
         )
 
     def forward(
@@ -260,8 +350,14 @@ class DecoupledUncertaintyGatedNet(nn.Module):
         drop_rate: float = 0.2,
         modality_dropout_p: float = 0.3,
         unknown_meta_vec: np.ndarray | None = None,
+        meta_blocks: FieldBlocks | None = None,
+        gate_variant: str = "full",
     ) -> None:
         super().__init__()
+        if gate_variant not in GATE_VARIANTS:
+            raise ValueError(f"gate_variant must be one of {GATE_VARIANTS}, got {gate_variant!r}")
+        self.gate_variant = gate_variant
+        self.meta_blocks = meta_blocks or default_field_blocks(meta_dim)
         self.num_classes = int(num_classes)
         self.modality_dropout_p = float(modality_dropout_p)
 
@@ -302,22 +398,24 @@ class DecoupledUncertaintyGatedNet(nn.Module):
         meta_logits: torch.Tensor,
         meta_mask: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Fuse visual and metadata logits gated by visual entropy and metadata presence."""
-        probs = torch.softmax(vis_logits.detach().float(), dim=1)
-        entropy = -(probs * torch.log(probs.clamp_min(1e-8))).sum(dim=1, keepdim=True)
-        u = entropy / math.log(max(2, self.num_classes))
+        """z_full = z_v + alpha * g * z_m with g = h(m) * sigmoid(b + w_u*u + w_m^T m).
 
-        has_any_meta = (meta_mask.sum(dim=1, keepdim=True) > 0.0).to(dtype=vis_logits.dtype)
-        gate_logit = (
-            self.gate_w_u * u.to(dtype=vis_logits.dtype)
-            + (meta_mask * self.gate_w_mask).sum(dim=1, keepdim=True)
-            + self.gate_bias
+        gate_variant:
+          "full"      (U) entropy + mask conditioned gate.
+          "mask_only" (M) same formula with w_u fixed to 0.
+          "fixed"     (F) one global coefficient: z_v + h(m) * alpha * z_m.
+        When no field is present (m = 000), h(m) = 0 and z_full == z_v exactly.
+        """
+        return fuse_logits_variant(
+            vis_logits,
+            meta_logits,
+            meta_mask,
+            gate_w_u=self.gate_w_u,
+            gate_w_mask=self.gate_w_mask,
+            gate_bias=self.gate_bias,
+            raw_alpha=self.raw_alpha,
+            variant=self.gate_variant,
         )
-        g = torch.sigmoid(gate_logit) * has_any_meta
-        alpha = torch.sigmoid(self.raw_alpha)
-        eff_gate = alpha * g
-        fused_logits = vis_logits.detach() + eff_gate * meta_logits.detach()
-        return fused_logits, eff_gate
 
     def forward(
         self,
@@ -335,6 +433,7 @@ class DecoupledUncertaintyGatedNet(nn.Module):
             unknown_meta_vec=self.unknown_meta_vec,
             modality_dropout_p=self.modality_dropout_p,
             is_training=self.training,
+            blocks=self.meta_blocks,
         )
         meta_logits = self.meta_prior_net(torch.cat([meta_in, mask_in], dim=1))
         fused_logits, eff_gate = self.fuse_logits(vis_logits, meta_logits, mask_in)
@@ -350,8 +449,13 @@ def build_model(
     model_cfg: dict[str, Any],
     meta_dim: int,
     unknown_meta_vec: np.ndarray | None = None,
+    meta_blocks: FieldBlocks | None = None,
 ) -> nn.Module:
-    """Instantiate model architecture from config."""
+    """Instantiate model architecture from config.
+
+    meta_blocks should come from MetadataProcessor.field_blocks so that field
+    masking never relies on a hard-coded vocabulary size.
+    """
     arch = str(model_cfg.get("arch", "image_only")).lower()
     backbone = str(model_cfg.get("backbone", "convnext_tiny"))
     num_classes = int(model_cfg.get("num_classes", 7))
@@ -388,6 +492,7 @@ def build_model(
             use_reliability_gate=bool(model_cfg.get("use_reliability_gate", True)),
             aux_visual_weight=float(model_cfg.get("aux_visual_weight", 0.3)),
             unknown_meta_vec=unknown_meta_vec,
+            meta_blocks=meta_blocks,
         )
 
     if arch == "decoupled_ugf":
@@ -401,6 +506,8 @@ def build_model(
             drop_rate=drop_rate,
             modality_dropout_p=float(model_cfg.get("modality_dropout_p", 0.3)),
             unknown_meta_vec=unknown_meta_vec,
+            meta_blocks=meta_blocks,
+            gate_variant=str(model_cfg.get("gate_variant", "full")),
         )
 
     raise ValueError(f"Unsupported model arch: {arch}")

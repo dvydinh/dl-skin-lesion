@@ -37,7 +37,7 @@ def verify_metadata_processor() -> MetadataProcessor:
     # Unseen category must map safely to 'unknown' without crashing.
     vec_unseen, mask_unseen = proc.transform_row(None, "other", "alien_site")
     assert vec_unseen.shape == (proc.meta_dim,)
-    assert mask_unseen[0] == 0.0
+    assert mask_unseen.tolist() == [0.0, 0.0, 0.0], "OOV categories must be flagged absent"
     assert vec_unseen[0] == 0.0 and vec_unseen[1] == 1.0
 
     unk_vec = proc.unknown_vector()
@@ -108,7 +108,7 @@ def verify_models_and_losses(proc: MetadataProcessor) -> None:
     loss_laf = build_loss({"name": "logit_adjusted_focal", "tau": 1.0, "gamma": 1.5}, train_counts).to(device)
 
     for label, m_cfg in arch_configs:
-        model = build_model(m_cfg, meta_dim=proc.meta_dim, unknown_meta_vec=proc.unknown_vector()).to(device)
+        model = build_model(m_cfg, meta_dim=proc.meta_dim, unknown_meta_vec=proc.unknown_vector(), meta_blocks=proc.field_blocks).to(device)
         model.train()
         model.zero_grad(set_to_none=True)
 
