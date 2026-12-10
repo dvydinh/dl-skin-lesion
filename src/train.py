@@ -71,6 +71,7 @@ def train_one_epoch(
     total_loss = 0.0
     total_samples = 0
     gate_values: list[float] = []
+    clip_events = {"vis": 0, "meta": 0, "steps": 0}
 
     optimizer.zero_grad(set_to_none=True)
     num_batches = len(loader) if max_batches is None else min(len(loader), max_batches)
@@ -101,7 +102,16 @@ def train_one_epoch(
         is_accum_step = ((step_idx + 1) % grad_accum_steps == 0) or ((step_idx + 1) == num_batches)
         if is_accum_step:
             scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            if hasattr(model, "meta_prior_net") and hasattr(model, "visual_encoder"):
+                # Decoupled model: clip each branch on its own norm so the visual
+                # update scale never depends on metadata gradients.
+                vis_norm = torch.nn.utils.clip_grad_norm_(model.visual_encoder.parameters(), max_norm=1.0)
+                meta_norm = torch.nn.utils.clip_grad_norm_(model.meta_prior_net.parameters(), max_norm=1.0)
+                clip_events["vis"] += int(float(vis_norm) > 1.0)
+                clip_events["meta"] += int(float(meta_norm) > 1.0)
+                clip_events["steps"] += 1
+            else:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             old_scale = scaler.get_scale()
             scaler.step(optimizer)
             scaler.update()
@@ -118,6 +128,8 @@ def train_one_epoch(
     return {
         "train_loss": round(total_loss / max(1, total_samples), 6),
         "train_gate_mean": round(float(np.mean(gate_values)), 4) if gate_values else None,
+        "clip_frac_vis": round(clip_events["vis"] / clip_events["steps"], 4) if clip_events["steps"] else None,
+        "clip_frac_meta": round(clip_events["meta"] / clip_events["steps"], 4) if clip_events["steps"] else None,
     }
 
 
@@ -371,6 +383,7 @@ def main() -> int:
         cfg["model"],
         meta_dim=meta_proc.meta_dim,
         unknown_meta_vec=meta_proc.unknown_vector(),
+        meta_blocks=meta_proc.field_blocks,
     ).to(device)
 
     train_class_counts = compute_train_class_counts(train_df, num_classes=len(CLASS_NAMES))

@@ -16,7 +16,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.dataset import HAM10000Dataset, build_transforms  # noqa: E402
+from src.dataset import ALL_FIELD_MASKS, HAM10000Dataset, build_transforms  # noqa: E402
 from src.losses import build_loss  # noqa: E402
 from src.metrics import measure_efficiency  # noqa: E402
 from src.train import evaluate_loader  # noqa: E402
@@ -41,6 +41,20 @@ def main() -> int:
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--num-workers", type=int, default=2)
     parser.add_argument("--measure-efficiency", action="store_true")
+    parser.add_argument(
+        "--field-masks",
+        type=str,
+        nargs="*",
+        default=None,
+        help=(
+            "Per-field allowed masks in (age, sex, loc) order, e.g. 000 100 111 or 'all'. "
+            "Effective presence = natural presence AND allowed. Logged separately from "
+            "whole-record missing rates."
+        ),
+    )
+    parser.add_argument(
+        "--efficiency-precision", type=str, default="fp32", choices=["fp32", "fp16"]
+    )
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -102,6 +116,41 @@ def main() -> int:
             flush=True,
         )
 
+    if args.field_masks:
+        masks = ALL_FIELD_MASKS if args.field_masks == ["all"] else args.field_masks
+        all_results["results_by_field_mask"] = {}
+        for fmask in masks:
+            ds = HAM10000Dataset(
+                eval_df,
+                args.data_dir,
+                meta_proc,
+                eval_transform,
+                eval_field_mask=fmask,
+            )
+            loader = DataLoader(
+                ds,
+                batch_size=args.batch_size,
+                shuffle=False,
+                num_workers=args.num_workers,
+                pin_memory=(device.type == "cuda"),
+            )
+            metrics, records = evaluate_loader(
+                model=model,
+                loader=loader,
+                criterion=criterion,
+                device=device,
+                use_amp=use_amp,
+            )
+            all_results["results_by_field_mask"][f"allowed_{fmask}"] = metrics
+            pd.DataFrame(records).to_csv(
+                args.run_dir / f"{args.split}_predictions_fieldmask_{fmask}.csv", index=False
+            )
+            print(
+                f"[EVAL {args.split} | field_mask={fmask}] macro_f1={metrics['macro_f1']:.4f} | "
+                f"bal_acc={metrics['balanced_accuracy']:.4f}",
+                flush=True,
+            )
+
     if args.measure_efficiency:
         eff = measure_efficiency(
             model=model,
@@ -109,6 +158,7 @@ def main() -> int:
             meta_dim=meta_proc.meta_dim,
             device=device,
             batch_size=1,
+            precision=args.efficiency_precision,
         )
         all_results["efficiency"] = eff
         print(
