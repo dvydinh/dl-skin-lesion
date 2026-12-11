@@ -131,3 +131,4 @@ def test_fit_rejects_mixed_checkpoints(tmp_path: Path) -> None:
         capture_output=True,
     )
     assert res.returncode != 0
+

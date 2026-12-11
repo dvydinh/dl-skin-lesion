@@ -152,10 +152,23 @@ def main() -> int:
     counts = compute_train_class_counts(splits_df[splits_df["split"] == "train"])
     criterion = build_loss(cfg["loss"], counts).double()
 
+    if "calib" in set(splits_df["split"]):
+        from scripts.study_revision import validate_caches
+        for files, allowed_roles in ((args.calib, {"calib"}), (args.eval, {"val", "test"})):
+            names = [p.stem.split("_mask") for p in files]
+            roles = {name[0] for name in names}
+            parents = {p.parent for p in files}
+            if len(parents) != 1 or len(roles) != 1 or not roles <= allowed_roles:
+                raise ValueError("Cache roles or directories disagree with study manifest")
+            if any(len(name) != 2 or path.suffix != ".pt" for name, path in zip(names, files)):
+                raise ValueError("Expected <role>_mask<bits>.pt")
+            validate_caches(args.run_dir, args.splits_csv, parents.pop(), roles.pop(), [name[1] for name in names])
     calib = load_caches(args.calib)
     evalc = load_caches(args.eval)
     if calib["checkpoint_sha256"] != evalc["checkpoint_sha256"]:
         raise RuntimeError("Calibration and evaluation caches use different checkpoints")
+    if set(calib["lesion_id"]) & set(evalc["lesion_id"]):
+        raise RuntimeError("Calibration and evaluation share lesion_ids")
     if set(calib["image_id"]) & set(evalc["image_id"]):
         raise RuntimeError("Calibration and evaluation share image_ids")
     w = record_weights(calib["image_id"])

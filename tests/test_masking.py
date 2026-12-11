@@ -196,3 +196,4 @@ def test_mask_only_ignores_entropy() -> None:
     b, _ = fuse_logits_variant(zv * 10, zm, mask, variant="mask_only", **params)
     # Gate must be identical even though entropy differs.
     assert torch.allclose(a - zv, b - zv * 10, atol=1e-6)
+

@@ -79,3 +79,4 @@ def test_half_precision_inputs_finite() -> None:
     loss.backward()
     assert loss.dtype == torch.float32
     assert torch.isfinite(loss) and torch.isfinite(z.grad.float()).all()
+

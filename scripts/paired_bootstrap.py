@@ -39,6 +39,8 @@ def paired_table(df: pd.DataFrame, a: str, b: str) -> pd.DataFrame:
     if set(da.index) != set(db.index):
         raise ValueError("Variants do not cover the same rows")
     db = db.loc[da.index]
+    if da.empty or not da["lesion_id"].equals(db["lesion_id"]):
+        raise ValueError("Empty pair or lesion ids disagree between variants")
     if not (da["target"].to_numpy() == db["target"].to_numpy()).all():
         raise ValueError("Targets disagree between variants")
     return pd.DataFrame(
@@ -88,8 +90,12 @@ def main() -> int:
             df = df[df["field_mask"] == args.field_mask]
         tables.append(paired_table(df, args.a, args.b))
     ref_index = tables[0].index
+    if any(set(t.index) != set(ref_index) for t in tables):
+        raise ValueError("Seeds cover different rows")
     tables = [t.loc[ref_index] for t in tables]
     for t in tables[1:]:
+        if not t["target"].equals(tables[0]["target"]):
+            raise ValueError("Seeds disagree on targets")
         if not (t["lesion_id"].to_numpy() == tables[0]["lesion_id"].to_numpy()).all():
             raise ValueError("Seeds disagree on lesion ids")
 
@@ -106,7 +112,7 @@ def main() -> int:
             [metric(y[rows], t["pred_a"].to_numpy()[rows]) - metric(y[rows], t["pred_b"].to_numpy()[rows]) for t in tables]
         )
     lo, hi = np.quantile(deltas, [0.025, 0.975])
-    sd_seed = float(np.std(per_seed, ddof=1)) if len(per_seed) > 1 else float("nan")
+    sd_seed = float(np.std(per_seed, ddof=1)) if len(per_seed) > 1 else None
     result = {
         "contrast": f"{args.a} - {args.b}",
         "metric": args.metric,
@@ -131,3 +137,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+

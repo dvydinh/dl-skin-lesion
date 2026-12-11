@@ -1,7 +1,7 @@
 """Export per-image FP32 branch logits from a decoupled (P2) run for offline fusion fitting.
 
 For every requested split and field mask, writes one .pt cache with:
-image_id, lesion_id, label, natural presence, effective presence, z_v, z_m,
+image_id, lesion_id, label, effective presence, z_v, z_m,
 plus SHA-256 of the checkpoint, the split CSV and the class order.
 
 z_v is recomputed per mask only for clarity; it does not depend on metadata.
@@ -67,7 +67,7 @@ def main() -> int:
     p.add_argument("--run-dir", type=Path, required=True)
     p.add_argument("--data-dir", type=Path, default=PROJECT_ROOT / "data")
     p.add_argument("--splits-csv", type=Path, default=PROJECT_ROOT / "data/processed/splits.csv")
-    p.add_argument("--splits", nargs="+", default=["val"], choices=["train", "val", "test"])
+    p.add_argument("--splits", nargs="+", default=["val"], choices=["train", "val", "calib", "test"])
     p.add_argument("--field-masks", nargs="+", default=["111"])
     p.add_argument("--out-dir", type=Path, required=True)
     p.add_argument("--batch-size", type=int, default=64)
@@ -109,3 +109,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
