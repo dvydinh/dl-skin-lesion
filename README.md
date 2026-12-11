@@ -181,6 +181,30 @@ python scripts/generate_dynamics_figure.py
 | [`reports/corruption_summary.csv`](reports/corruption_summary.csv) | Clean, blur, illumination-shift, and hair+vignette scores |
 | [`reports/gradcam_cases.json`](reports/gradcam_cases.json) | Selected test Grad-CAM success/failure case records |
 
+## Revision in progress (`study/dug-cpf-revision`)
+
+> [!WARNING]
+> The loss gradient and partial-metadata masking were fixed after commit `a3a4a22`.
+> All numbers in `reports/` and `paper/` come from that commit and are **not yet
+> regenerated**. See [`experiments/CHANGELOG.md`](experiments/CHANGELOG.md) and the
+> draft protocol [`experiments/protocol.md`](experiments/protocol.md).
+
+```bash
+# Unit tests: loss gradient, field-masking leakage, m=000 fallback, analysis pipeline
+python -m pytest -q tests
+
+# Development only (validation split); test split is reserved for the locked protocol
+python src/evaluate.py --run-dir <run> --split val --field-masks all
+
+# Offline V / F / M / U comparison on the same frozen logits (decoupled_ugf runs)
+python scripts/export_logits.py --run-dir <run> --splits val --field-masks all --out-dir artifacts/revision/cache/<run>
+python scripts/fit_fusion_variants.py --calib <calib caches> --eval <eval caches> --run-dir <run> --out artifacts/revision/fusion/<run>
+python scripts/paired_bootstrap.py --preds <per-seed predictions.csv ...> --a U --b F --field-mask 111
+```
+
+`--field-masks`, `export_logits.py`, `fit_fusion_variants.py` and `paired_bootstrap.py`
+are new in this branch; validation A / calibration B manifests are not yet implemented.
+
 ## Repository Structure
 
 ```text
