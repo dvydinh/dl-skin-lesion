@@ -55,11 +55,14 @@ def main() -> int:
     parser.add_argument(
         "--efficiency-precision", type=str, default="fp32", choices=["fp32", "fp16"]
     )
+    parser.add_argument("--fp32", action="store_true", help="Evaluate baseline predictions without autocast")
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     cfg, meta_proc, model, ckpt = load_trained_run(args.run_dir, device)
-    use_amp = bool(cfg.get("train", {}).get("amp", True)) and device.type == "cuda"
+    if ckpt.get("val_metrics", {}).get("decoupled_details", {}).get("gate_status") == "unfitted":
+        raise ValueError("Branch checkpoint has no fitted gate. Use export_logits and offline fusion.")
+    use_amp = not args.fp32 and bool(cfg.get("train", {}).get("amp", True)) and device.type == "cuda"
 
     splits_df = pd.read_csv(args.splits_csv)
     train_df = splits_df[splits_df["split"] == "train"].reset_index(drop=True)

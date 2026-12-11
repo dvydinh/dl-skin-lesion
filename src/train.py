@@ -307,6 +307,8 @@ def main() -> int:
     parser.add_argument("--grad-accum-steps", type=int, default=None)
     parser.add_argument("--num-workers", type=int, default=None)
     parser.add_argument("--max-batches", type=int, default=None)
+    parser.add_argument("--branches-only", action="store_true",
+                        help="Save restored P2 branches for offline gate fitting; skip in-sample calibration.")
     args = parser.parse_args()
 
     with args.config.open("r", encoding="utf-8") as f:
@@ -562,49 +564,58 @@ def main() -> int:
         if best_meta_state is not None:
             model.meta_prior_net.load_state_dict(best_meta_state)
 
-        vis_m, meta_m, v_logits, m_logits, m_masks, v_targets = collect_decoupled_val(
-            model=model,
-            loader=val_loader,
-            criterion=criterion,
-            device=device,
-            use_amp=use_amp,
-            max_batches=val_max_batches,
-        )
-        gate_info = calibrate_decoupled_gate(
-            model=model,
-            val_vis_logits=v_logits,
-            val_meta_logits=m_logits,
-            val_meta_mask=m_masks,
-            val_targets=v_targets,
-            criterion=criterion,
-            steps=300,
-            lr=0.05,
-        )
-        calibrated_val_metrics, _ = evaluate_loader(
-            model=model,
-            loader=val_loader,
-            criterion=criterion,
-            device=device,
-            use_amp=use_amp,
-            max_batches=val_max_batches,
-        )
-        calibrated_val_metrics["decoupled_details"] = {
-            "best_vis_epoch": best_vis_epoch,
-            "best_meta_epoch": best_meta_epoch,
-            "val_vis_macro_f1": vis_m["macro_f1"],
-            "val_meta_macro_f1": meta_m["macro_f1"],
-            "val_fused_macro_f1": calibrated_val_metrics["macro_f1"],
-            **gate_info,
-        }
-        best_metrics = calibrated_val_metrics
-        best_macro_f1 = calibrated_val_metrics["macro_f1"]
-        print(
-            f"[GATE CALIBRATED] vis_ep={best_vis_epoch} (vis_f1={vis_m['macro_f1']:.4f}) | "
-            f"meta_ep={best_meta_epoch} (meta_f1={meta_m['macro_f1']:.4f}) | "
-            f"fused_f1={best_macro_f1:.4f} | w_u={gate_info['gate_w_u']} "
-            f"bias={gate_info['gate_bias']} alpha={gate_info['alpha']}",
-            flush=True,
-        )
+        if args.branches_only:
+            best_metrics["decoupled_details"] = {
+                "best_vis_epoch": best_vis_epoch,
+                "best_meta_epoch": best_meta_epoch,
+                "val_vis_macro_f1": best_macro_f1,
+                "val_meta_macro_f1": best_meta_macro_f1,
+                "gate_status": "unfitted",
+            }
+        else:
+            vis_m, meta_m, v_logits, m_logits, m_masks, v_targets = collect_decoupled_val(
+                model=model,
+                loader=val_loader,
+                criterion=criterion,
+                device=device,
+                use_amp=use_amp,
+                max_batches=val_max_batches,
+            )
+            gate_info = calibrate_decoupled_gate(
+                model=model,
+                val_vis_logits=v_logits,
+                val_meta_logits=m_logits,
+                val_meta_mask=m_masks,
+                val_targets=v_targets,
+                criterion=criterion,
+                steps=300,
+                lr=0.05,
+            )
+            calibrated_val_metrics, _ = evaluate_loader(
+                model=model,
+                loader=val_loader,
+                criterion=criterion,
+                device=device,
+                use_amp=use_amp,
+                max_batches=val_max_batches,
+            )
+            calibrated_val_metrics["decoupled_details"] = {
+                "best_vis_epoch": best_vis_epoch,
+                "best_meta_epoch": best_meta_epoch,
+                "val_vis_macro_f1": vis_m["macro_f1"],
+                "val_meta_macro_f1": meta_m["macro_f1"],
+                "val_fused_macro_f1": calibrated_val_metrics["macro_f1"],
+                **gate_info,
+            }
+            best_metrics = calibrated_val_metrics
+            best_macro_f1 = calibrated_val_metrics["macro_f1"]
+            print(
+                f"[GATE CALIBRATED] vis_ep={best_vis_epoch} (vis_f1={vis_m['macro_f1']:.4f}) | "
+                f"meta_ep={best_meta_epoch} (meta_f1={meta_m['macro_f1']:.4f}) | "
+                f"fused_f1={best_macro_f1:.4f} | w_u={gate_info['gate_w_u']} "
+                f"bias={gate_info['gate_bias']} alpha={gate_info['alpha']}",
+                flush=True,
+            )
         torch.save(
             {
                 "epoch": best_vis_epoch,

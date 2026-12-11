@@ -79,7 +79,9 @@ class MetadataProcessor:
         for raw_age in train_df["age"].tolist():
             if not _is_missing(raw_age):
                 try:
-                    ages.append(float(raw_age))
+                    age = float(raw_age)
+                    if math.isfinite(age):
+                        ages.append(age)
                 except (TypeError, ValueError):
                     continue
 
