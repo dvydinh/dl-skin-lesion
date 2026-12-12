@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import random
 import argparse
 import json
 import math
@@ -309,6 +311,7 @@ def main() -> int:
     parser.add_argument("--max-batches", type=int, default=None)
     parser.add_argument("--branches-only", action="store_true",
                         help="Save restored P2 branches for offline gate fitting; skip in-sample calibration.")
+    parser.add_argument("--checkpoint-each-epoch", action="store_true", help="Save and resume last.pt in this run directory")
     args = parser.parse_args()
 
     with args.config.open("r", encoding="utf-8") as f:
@@ -453,7 +456,29 @@ def main() -> int:
     history: list[dict[str, Any]] = []
     val_max_batches = max(1, args.max_batches // 2) if args.max_batches is not None else None
 
-    for epoch in range(1, epochs + 1):
+    last = run_dir / "last.pt"
+    start_epoch = 1
+    if args.checkpoint_each_epoch:
+        signature = (cfg, hashlib.sha256(args.splits_csv.read_bytes()).hexdigest(), args.max_batches, args.branches_only, use_amp)
+        if last.is_file():
+            state = torch.load(last, map_location="cpu", weights_only=False)
+            if state["signature"] != signature:
+                raise ValueError("Resume checkpoint configuration or manifest differs")
+            model.load_state_dict(state["model"])
+            optimizer.load_state_dict(state["optimizer"])
+            scheduler.load_state_dict(state["scheduler"])
+            scaler.load_state_dict(state["scaler"])
+            history = state["history"]
+            best_macro_f1, best_metrics, best_vis_state, best_meta_state, best_vis_epoch, best_meta_epoch, best_meta_macro_f1, epochs_no_improve = state["selection"]
+            random.setstate(state["python_rng"])
+            np.random.set_state(state["numpy_rng"])
+            torch.set_rng_state(state["torch_rng"])
+            if state["cuda_rng"] is not None:
+                torch.cuda.set_rng_state(state["cuda_rng"])
+            start_epoch = history[-1]["epoch"] + 1
+            del state
+            print(f"[RESUME] Next epoch {start_epoch}", flush=True)
+    for epoch in range(start_epoch, epochs + 1):
         t0 = time.perf_counter()
         train_stats = train_one_epoch(
             model=model,
@@ -547,16 +572,28 @@ def main() -> int:
                     "config": cfg,
                     "class_names": CLASS_NAMES,
                 },
-                run_dir / "best.pt",
+                run_dir / "best.tmp",
             )
+            (run_dir / "best.tmp").replace(run_dir / "best.pt")
         else:
             epochs_no_improve += 1
-            if epochs_no_improve >= patience:
-                print(
-                    f"[EARLY STOP] No val_macro_f1 improvement for {patience} epochs.",
-                    flush=True,
-                )
-                break
+        if args.checkpoint_each_epoch:
+            state = dict(signature=signature, model=model.state_dict(), optimizer=optimizer.state_dict(),
+                         scheduler=scheduler.state_dict(), scaler=scaler.state_dict(), history=history,
+                         selection=(best_macro_f1, best_metrics, best_vis_state, best_meta_state, best_vis_epoch,
+                                    best_meta_epoch, best_meta_macro_f1, epochs_no_improve),
+                         torch_rng=torch.get_rng_state(), numpy_rng=np.random.get_state(),
+                         python_rng=random.getstate(), cuda_rng=torch.cuda.get_rng_state() if device.type == "cuda" else None)
+            temp = last.with_suffix(".tmp")
+            torch.save(state, temp)
+            temp.replace(last)
+            del state
+        if epochs_no_improve >= patience:
+            print(
+                f"[EARLY STOP] No val_macro_f1 improvement for {patience} epochs.",
+                flush=True,
+            )
+            break
 
     if is_decoupled:
         if best_vis_state is not None:
