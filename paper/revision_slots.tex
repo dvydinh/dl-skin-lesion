@@ -1,0 +1,15 @@
+% Draft snippet, include in the preamble BEFORE \begin{document}.
+% When results are verified, copy revision_numbers.tex alongside main.tex.
+\IfFileExists{revision_numbers.tex}{\input{revision_numbers.tex}}{}
+\providecommand{\DugUFDelta}{###}
+\providecommand{\DugUFLow}{###}
+\providecommand{\DugUFHigh}{###}
+\providecommand{\DugUMDelta}{###}
+\providecommand{\DugUMLow}{###}
+\providecommand{\DugUMHigh}{###}
+\providecommand{\DugSeeds}{###}
+% Copy into Results only after checking support counts, checksums and seed list.
+% Across \DugSeeds{} seeds, the paired balanced-accuracy difference was
+% \DugUFDelta{} percentage points for U versus F (95\% lesion-bootstrap CI
+% [\DugUFLow{}, \DugUFHigh{}]) and \DugUMDelta{} for U versus M
+% (95\% CI [\DugUMLow{}, \DugUMHigh{}]).

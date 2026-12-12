@@ -15,13 +15,13 @@
 
 </div>
 
-> **TL;DR** — Reproducible PyTorch benchmark across **18 controlled runs** for 7-class skin lesion diagnosis on **HAM10000** (`10,015` images, `7,470` lesions) under a strict lesion-grouped split. Replacing cross-entropy with **Logit-Adjusted Focal Loss (`B2`)** boosts Balanced Accuracy by `+5.86%`, while joint end-to-end FiLM gating (`P1`, `+419,911` params) hurts test Macro-F1. Our **Decoupled Uncertainty-Gated Clinical Prior Fusion (`P2: DUG-CPF`, `+2,189` params)** reaches the best 3-seed **Balanced Accuracy (`0.7739 ± 0.0065`)**, steady **Malignant Recall (`0.7342 ± 0.0073`)**, and holds `0.7254 ± 0.0067` Macro-F1 even when 100% of patient metadata is dropped.
+> **TL;DR:** Reproducible PyTorch benchmark across **18 controlled runs** for 7-class skin lesion diagnosis on **HAM10000** (`10,015` images, `7,470` lesions) under a strict lesion-grouped split. Replacing cross-entropy with **Logit-Adjusted Focal Loss (`B2`)** boosts Balanced Accuracy by `+5.86%`, while joint end-to-end FiLM gating (`P1`, `+419,911` params) hurts test Macro-F1. Our **Decoupled Uncertainty-Gated Clinical Prior Fusion (`P2: DUG-CPF`, `+2,189` params)** reaches the best 3-seed **Balanced Accuracy (`0.7739 ± 0.0065`)**, steady **Malignant Recall (`0.7342 ± 0.0073`)**, and holds `0.7254 ± 0.0067` Macro-F1 even when 100% of patient metadata is dropped.
 
 ## Course Information
 
 | Item | Details |
 |---|---|
-| Course | Deep Learning and Applications — Project Assignment (Deep Learning Bootcamp) |
+| Course | Deep Learning and Applications: Project Assignment (Deep Learning Bootcamp) |
 | Course Code | CO3133 |
 | Semester / Academic Year | Semester I, 2026–2027 |
 | Institution | Faculty of Computer Science & Engineering, HCMUT |
@@ -153,7 +153,7 @@ python src/evaluate.py --run-dir runs/p2_dug_cpf_s42 --split test --missing-meta
 
 1. Open [`notebooks/kaggle_run_ham10000.ipynb`](notebooks/kaggle_run_ham10000.ipynb) on Kaggle and attach `kmader/skin-cancer-mnist-ham10000`.
 2. Enable **GPU**, **Internet ON**, and **Persistence: Files only**.
-3. Run Cells 1–6 (resumable via `scripts/run_experiments.py` — completed checkpoints and metric JSONs are skipped automatically).
+3. Run Cells 1–6 (resumable via `scripts/run_experiments.py`; completed checkpoints and metric JSONs are skipped automatically).
 
 ## Verification & Artifacts
 
@@ -190,20 +190,26 @@ python scripts/generate_dynamics_figure.py
 > draft protocol [`experiments/protocol.md`](experiments/protocol.md).
 
 ```bash
-# Unit tests: loss gradient, field-masking leakage, m=000 fallback, analysis pipeline
+# Unit tests: loss gradient, field-masking leakage, m=000 fallback, analysis & revision checks
 python -m pytest -q tests
 
-# Development only (validation split); test split is reserved for the locked protocol
-python src/evaluate.py --run-dir <run> --split val --field-masks all
+# Rebuild lesion-grouped A/B study manifest (train / val A / calib B / historical test)
+python scripts/study_revision.py data/processed/splits.csv data/processed/study_splits.csv
 
-# Offline V / F / M / U comparison on the same frozen logits (decoupled_ugf runs)
-python scripts/export_logits.py --run-dir <run> --splits val --field-masks all --out-dir artifacts/revision/cache/<run>
-python scripts/fit_fusion_variants.py --calib <calib caches> --eval <eval caches> --run-dir <run> --out artifacts/revision/fusion/<run>
-python scripts/paired_bootstrap.py --preds <per-seed predictions.csv ...> --a U --b F --field-mask 111
+# Train P2 branches only (no in-sample gate fit on val A) and independent B2 baseline
+python src/train.py --config configs/p2_dug_cpf.yaml --splits-csv data/processed/study_splits.csv --branches-only --run-name p2_s42 --seed 42
+python src/train.py --config configs/b2_convnext_la_focal.yaml --splits-csv data/processed/study_splits.csv --run-name b2_s42 --seed 42
+
+# Offline V / F / M / U comparison on frozen FP32 logits (fit on calib B, evaluate on target role)
+python scripts/export_logits.py --run-dir <p2_run> --splits-csv data/processed/study_splits.csv --splits calib test --field-masks all --out-dir artifacts/revision/cache/<p2_run>
+python scripts/fit_fusion_variants.py --calib artifacts/revision/cache/<p2_run>/calib_mask*.pt --eval artifacts/revision/cache/<p2_run>/test_mask*.pt --run-dir <p2_run> --splits-csv data/processed/study_splits.csv --out artifacts/revision/fusion/<p2_run>
+python src/evaluate.py --run-dir <b2_run> --split test --splits-csv data/processed/study_splits.csv --fp32
+
+# Build per-seed, per-class, paired lesion-bootstrap CI, and LaTeX macro outputs
+python scripts/study_report.py --root <study_root> --manifest data/processed/study_splits.csv --seeds 42 123 2026
 ```
 
-`--field-masks`, `export_logits.py`, `fit_fusion_variants.py` and `paired_bootstrap.py`
-are new in this branch; validation A / calibration B manifests are not yet implemented.
+Colab execution notebook: [`notebooks/Colab-DUG-CPF.ipynb`](notebooks/Colab-DUG-CPF.ipynb) (paired with [`experiments/colab_protocol.txt`](experiments/colab_protocol.txt) and [`paper/revision_slots.tex`](paper/revision_slots.tex)).
 
 ## Repository Structure
 
