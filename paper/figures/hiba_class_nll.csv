@@ -1,0 +1,7 @@
+cohort,contrast,delta,CI_low,CI_high
+wide,mel,0.024072,0.009732,0.039465
+wide,nv,-0.006412,-0.012936,-0.000339
+wide,mel_minus_nv,0.030484,0.014954,0.046711
+conservative,mel,0.026558,0.011913,0.041556
+conservative,nv,-0.006409,-0.013749,0.000384
+conservative,mel_minus_nv,0.032967,0.016942,0.049762
